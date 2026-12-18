@@ -179,12 +179,6 @@ fn receiver_thread(log_file_path: &str) -> TokenStream {
                 .open(#log_file_path) { f } else { return };
             let mut writer = BufWriter::new(file);
 
-            macro_rules! log {
-                () => {
-
-                }
-            }
-
             let mut shutting_down = false;
 
             loop {
