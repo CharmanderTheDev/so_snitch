@@ -7,12 +7,15 @@ fn ptr_static(
 ) -> TokenStream {
 
     quote! {
-        static #ptr_ident: LazyLock<usize> = LazyLock::new(|| {
+        static #ptr_ident: LazyLock<Result<NonZeroUsize, String>> = LazyLock::new(|| {
 
-            unsafe { STATE.real_lib
-                .get::<*const ()>(#sym_name.as_bytes())
-                .map(|s| *s as usize)
-                .unwrap_or(0) }
+            let symbol = unsafe {
+                STATE.real_lib
+                    .get::<*const ()>(#sym_name.as_bytes())
+            }.map_err(|e| format!("Failed to resolve symbol: {e}"))?;
+
+            NonZeroUsize::new(*symbol as usize)
+                .ok_or_else(|| "Resolved symbol has a null address".to_string())
         });
     }
 }
@@ -90,6 +93,7 @@ fn imports() -> TokenStream {
         use dtor::dtor;
         use libloading::Library;
         use std::sync::{Mutex, LazyLock};
+        use std::num::NonZeroUsize;
         use std::thread::{self, JoinHandle};
         use std::fs::OpenOptions;
         use std::io::{BufWriter, Write};
@@ -224,8 +228,16 @@ fn record_call() -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn snitch_record_call(
             fn_idx: usize,
-            lock: &'static LazyLock<usize>
+            lock: &'static LazyLock<Result<NonZeroUsize, String>>
         ) -> usize {
+
+            let target = match LazyLock::force(lock) {
+                Ok(ptr) => ptr.get(),
+                Err(err) => {
+                    eprintln!("SNITCH: {err}");
+                    process::abort();
+                }
+            };
 
             thread::spawn(move || {
 
@@ -241,7 +253,7 @@ fn record_call() -> TokenStream {
                 );
             });
 
-            *LazyLock::force(lock)
+            target
         }
     }
 }
@@ -255,12 +267,12 @@ fn dtor() -> TokenStream {
 
             if LazyLock::get(&STATE).is_none() { return; }
 
-            STATE.log_tx.try_send(Message::Shutdown).unwrap();
+            if let Err(_) = STATE.log_tx.try_send(Message::Shutdown) { return; }
 
-            if let Some(handle) = STATE.receiver_handle.lock().unwrap().take() {
+            if let Ok(mut lock) = STATE.receiver_handle.lock() { if let Some(handle) = lock.take() {
 
                 let _ = handle.join();
-            }
+            }}
         }
     }
 }

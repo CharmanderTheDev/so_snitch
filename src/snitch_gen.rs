@@ -4,7 +4,7 @@ use crate::root::{RootAccess, require_root};
 use crate::token_gen::snitch_rust_token_stream;
 use anyhow::{Error, bail};
 use goblin::elf::Elf;
-use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC};
+use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STV_DEFAULT, STV_PROTECTED};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -31,10 +31,12 @@ fn extract_exported_functions(so_path: &str) -> anyhow::Result<Vec<String>> {
 
         let sym_type = sym.st_type();
         let sym_bind = sym.st_bind();
+        let visibility = sym.st_visibility();
 
         if (sym_type == STT_FUNC || sym_type == STT_GNU_IFUNC)
             && sym.st_shndx != 0
             && (sym_bind == STB_GLOBAL || sym_bind == STB_WEAK)
+            && (visibility == STV_DEFAULT || visibility == STV_PROTECTED)
         {
             if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
                 if !name.is_empty() {
@@ -118,7 +120,14 @@ pub fn gen_snitch_so(
     }
 
     let built_so = tmp_dir.join("target/release/libsnitch_builder.so");
-    fs::copy(&built_so, output_path)?;
+    let staged_so = output_path.with_file_name(format!(
+        ".{}.{}.tmp",
+        output_path.file_name().unwrap().to_string_lossy(),
+        Uuid::new_v4()
+    ));
+
+    fs::copy(&built_so, &staged_so)?;
+    fs::rename(&staged_so, output_path)?;
 
     fs::remove_dir_all(tmp_dir)?;
 
