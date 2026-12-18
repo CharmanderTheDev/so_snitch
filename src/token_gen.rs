@@ -1,0 +1,307 @@
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{format_ident, quote};
+
+fn ptr_static(
+    sym_name: &String,
+    ptr_ident: &Ident
+) -> TokenStream {
+
+    quote! {
+        static #ptr_ident: LazyLock<usize> = LazyLock::new(|| {
+
+            unsafe { STATE.real_lib
+                .get::<*const ()>(#sym_name.as_bytes())
+                .map(|s| *s as usize)
+                .unwrap_or(0) }
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn trampoline(
+    idx: usize,
+    sym_name: &String,
+    _fn_ident: &Ident,
+    ptr_ident: &Ident,
+) -> TokenStream {
+
+    let stub_ident = format_ident!("__snitch_stub_{}", idx);
+
+    quote! {
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        #[unsafe(export_name = #sym_name)]
+        pub unsafe extern "C" fn #stub_ident() {
+
+            std::arch::naked_asm!(
+                "push rdi",                    // save all our registers
+                "push rsi",
+                "push rdx",
+                "push rcx",
+                "push r8",
+                "push r9",
+                "push rax",
+                "sub rsp, 128",
+                "movdqu [rsp + 0], xmm0",
+                "movdqu [rsp + 16], xmm1",
+                "movdqu [rsp + 32], xmm2",
+                "movdqu [rsp + 48], xmm3",
+                "movdqu [rsp + 64], xmm4",
+                "movdqu [rsp + 80], xmm5",
+                "movdqu [rsp + 96], xmm6",
+                "movdqu [rsp + 112], xmm7",
+                "mov rdi, {idx}",              // move idx into the first function argument
+                "lea rsi, [rip + {real_ptr}]", // put our needed LazyLock into the second function argument
+                "call {record}",               // call the snitching function
+                "mov r11, rax",                // save the actual usize from the LazyLock in r11 to jump back later
+                "movdqu xmm7, [rsp + 112]",    // restore all those registers from before
+                "movdqu xmm6, [rsp + 96]",
+                "movdqu xmm5, [rsp + 80]",
+                "movdqu xmm4, [rsp + 64]",
+                "movdqu xmm3, [rsp + 48]",
+                "movdqu xmm2, [rsp + 32]",
+                "movdqu xmm1, [rsp + 16]",
+                "movdqu xmm0, [rsp + 0]",
+                "add rsp, 128",
+                "pop rax",
+                "pop r9",
+                "pop r8",
+                "pop rcx",
+                "pop rdx",
+                "pop rsi",
+                "pop rdi",
+                "jmp r11",                     // jump to the usize from LazyLock now that we computed where the real function is
+                idx = const #idx,
+                record = sym snitch_record_call,
+                real_ptr = sym #ptr_ident,
+            );
+        }
+    }
+}
+
+fn imports() -> TokenStream {
+
+    quote! {
+
+        #![allow(warnings)]
+
+        use crossbeam_channel::{bounded, Sender, Receiver};
+        use crate::Message::Call;
+        use dtor::dtor;
+        use libloading::Library;
+        use std::sync::{Mutex, LazyLock};
+        use std::thread::{self, JoinHandle};
+        use std::fs::OpenOptions;
+        use std::io::{BufWriter, Write};
+        use std::process;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::fs;
+    }
+}
+
+fn consts(num: usize, symbols: &[String]) -> TokenStream {
+
+    quote! {
+        struct SnitchState {
+
+            real_lib: Library,
+
+            log_tx: Sender<Message>,
+            receiver_handle: Mutex<Option<JoinHandle<()>>>,
+
+            calling_process: u32,
+        }
+
+        #[derive(Copy, Clone)]
+        struct CallEvent {
+
+            fn_idx: usize,
+            timestamp_ns: u64,
+        }
+
+        #[derive(Copy, Clone)]
+        enum Message {
+
+            Call(CallEvent),
+            Shutdown,
+        }
+
+        const MAX_BATCH: usize = 256;
+
+        static SYMBOLS: [&str; #num] = [
+            #(#symbols),*
+        ];
+    }
+}
+
+fn state_lazylock(
+    real_so_path: &str,
+    log_file_path: &str
+) -> TokenStream {
+
+    let receiver = receiver_thread(log_file_path);
+
+    quote! {
+
+        static STATE: LazyLock<SnitchState> = LazyLock::new(|| {
+
+            let real_lib = unsafe { Library::new(#real_so_path)
+                .expect("SNITCH: failed to load original .so") };
+
+            let (tx, rx) = bounded::<Message>(MAX_BATCH);
+            let so_id = #real_so_path.to_string();
+            let calling_process = process::id();
+
+            let calling_process_name = fs::read_to_string("/proc/self/comm")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+
+            let receiver_handle = Mutex::new(Some(#receiver));
+
+            SnitchState { real_lib, log_tx: tx, receiver_handle, calling_process }
+        });
+    }
+}
+
+fn receiver_thread(log_file_path: &str) -> TokenStream {
+
+    quote! {
+
+        thread::spawn(move || {
+
+            let file = if let Ok(f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(#log_file_path) { f } else { return };
+            let mut writer = BufWriter::new(file);
+
+            macro_rules! log {
+                () => {
+
+                }
+            }
+
+            let mut shutting_down = false;
+
+            loop {
+
+                let msg = match
+                    (if shutting_down { rx.try_recv().map_err(|_| ()) }
+                    else { rx.recv().map_err(|_| ()) })
+                {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                };
+
+                match msg {
+
+                    Message::Call(CallEvent { fn_idx, timestamp_ns }) => {
+
+                        writeln!(
+                            &mut writer,
+                            "{}\t{}\t{}\t{}\t{}",
+                            calling_process,       // calling process pid
+                            calling_process_name,  // calling process name
+                            so_id,                 // .so path
+                            SYMBOLS[fn_idx],       // function name
+                            timestamp_ns,          // time of fn call
+                        );
+                    }
+
+                    Message::Shutdown => { shutting_down = true; }
+                }
+            }
+
+            writer.flush();
+        })
+    }
+}
+
+fn record_call() -> TokenStream {
+
+    quote! {
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn snitch_record_call(
+            fn_idx: usize,
+            lock: &'static LazyLock<usize>
+        ) -> usize {
+
+            thread::spawn(move || {
+
+                let _ = STATE.log_tx.try_send(
+                    Call(CallEvent {
+                        fn_idx,
+                        timestamp_ns:
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0),
+                    })
+                );
+            });
+
+            *LazyLock::force(lock)
+        }
+    }
+}
+
+fn dtor() -> TokenStream {
+
+    quote!{
+
+        #[dtor]
+        unsafe fn snitch_destructor() {
+
+            if LazyLock::get(&STATE).is_none() { return; }
+
+            STATE.log_tx.try_send(Message::Shutdown).unwrap();
+
+            if let Some(handle) = STATE.receiver_handle.lock().unwrap().take() {
+
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+pub fn snitch_rust_token_stream(
+    real_so_path: &str,
+    symbols: &[String],
+    log_file_path: &str,
+) -> TokenStream {
+    let num = symbols.len();
+
+    let mut ptr_statics = Vec::with_capacity(num);
+    let mut trampolines = Vec::with_capacity(num);
+
+    for (idx, sym_name) in symbols.iter().enumerate() {
+        let fn_ident = Ident::new(sym_name, Span::call_site());
+        let ptr_ident = format_ident!("REAL_PTR_{}", idx);
+
+        ptr_statics.push(ptr_static(&sym_name, &ptr_ident));
+        trampolines.push(trampoline(idx, &sym_name, &fn_ident, &ptr_ident));
+    }
+
+    let prologue = imports();
+    let statics = consts(num, &symbols);
+    let state_lazylock = state_lazylock(real_so_path, log_file_path);
+
+    let record = record_call();
+
+    let dtor = dtor();
+
+    quote! {
+
+        #prologue
+        #statics
+        #(#ptr_statics)*
+        #state_lazylock
+
+        #(#trampolines)*
+
+        #record
+
+        #dtor
+    }
+}
