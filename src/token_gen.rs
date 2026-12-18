@@ -112,8 +112,6 @@ fn consts(num: usize, symbols: &[String]) -> TokenStream {
 
             log_tx: Sender<Message>,
             receiver_handle: Mutex<Option<JoinHandle<()>>>,
-
-            calling_process: u32,
         }
 
         #[derive(Copy, Clone)]
@@ -162,7 +160,7 @@ fn state_lazylock(
 
             let receiver_handle = Mutex::new(Some(#receiver));
 
-            SnitchState { real_lib, log_tx: tx, receiver_handle, calling_process }
+            SnitchState { real_lib, log_tx: tx, receiver_handle }
         });
     }
 }
