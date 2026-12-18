@@ -1,0 +1,14 @@
+[package]
+name = "so_snitch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+goblin = "0.10.7"
+quote = "1.0"
+proc-macro2 = "1.0"
+syn = { version = "3.0.10", features = ["full"] }
+prettyplease = "0.3.0"
+anyhow = "1.0.104"
+uuid = { version = "1.29.2", features = ["v4"] }
+libc = "0.2.191"

@@ -1,0 +1,12 @@
+[lib]
+crate-type = ["cdylib"]
+
+[package]
+name = "snitch_builder"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libloading = "0.9.1"
+crossbeam-channel = "0.5.17"
+dtor = "1.0.8"
