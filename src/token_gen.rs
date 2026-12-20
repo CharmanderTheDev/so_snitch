@@ -207,36 +207,53 @@ fn receiver_thread(
                 .create(true)
                 .append(true)
                 .open(#log_file_path) { f } else { return };
-            let mut writer = BufWriter::new(file);
+
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+            let mut output = String::with_capacity(256 * 1024);
+            let mut batch: Vec<Message> = Vec::with_capacity(MAX_BATCH);
 
             let mut shutting_down = false;
 
             loop {
 
-                let msg = match
-                    (if shutting_down { rx.try_recv().map_err(|_| ()) }
-                    else { rx.recv().map_err(|_| ()) })
-                {
-                    Ok(msg) => msg,
+                let first_msg = match rx.recv() {
+                    Ok(m) => m,
                     Err(_) => break,
                 };
 
-                match msg {
+                batch.push(first_msg);
+                batch.extend(rx.try_iter());
 
-                    Message::Call(CallEvent { fn_idx, timestamp_ns }) => {
+                output.clear();
+                let mut shutdown = false;
 
-                        writeln!(
-                            &mut writer,
-                            "{}\t{}\t{}\t{}\t{}",
-                            calling_process,       // calling process pid
-                            calling_process_name,  // calling process name
-                            so_id,                 // .so path
-                            SYMBOLS[fn_idx],       // function name
-                            timestamp_ns,          // time of fn call
-                        );
-                    }
+                batch.drain(..).for_each(|msg| {
 
-                    Message::Shutdown => { shutting_down = true; }
+                    match msg {
+
+                        Message::Call(CallEvent { fn_idx, timestamp_ns }) => {
+                            use std::fmt::Write as FmtWrite;
+
+                            writeln!(
+                                &mut output,
+                                "{}\t{}\t{}\t{}\t{}",
+                                calling_process,       // calling process pid
+                                calling_process_name,  // calling process name
+                                so_id,                 // .so path
+                                SYMBOLS[fn_idx],       // function name
+                                timestamp_ns,          // time of fn call
+                            );
+                        },
+
+                        Message::Shutdown => shutdown = true,
+                    };
+                });
+
+                writer.write_all(output.as_bytes());
+
+                if shutdown {
+
+                    break;
                 }
             }
 
