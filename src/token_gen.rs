@@ -10,7 +10,7 @@ fn ptr_static(
         static #ptr_ident: LazyLock<Result<NonZeroUsize, String>> = LazyLock::new(|| {
 
             let symbol = unsafe {
-                STATE.real_lib
+                LIBRARY
                     .get::<*const ()>(#sym_name.as_bytes())
             }.map_err(|e| format!("Failed to resolve symbol: {e}"))?;
 
@@ -92,7 +92,8 @@ fn imports() -> TokenStream {
         use crate::Message::Call;
         use dtor::dtor;
         use libloading::Library;
-        use std::sync::{Mutex, LazyLock};
+        use std::collections::VecDeque;
+        use std::sync::{Mutex, LazyLock, OnceLock};
         use std::num::NonZeroUsize;
         use std::thread::{self, JoinHandle};
         use std::fs::OpenOptions;
@@ -106,13 +107,17 @@ fn imports() -> TokenStream {
 fn consts(num: usize, symbols: &[String]) -> TokenStream {
 
     quote! {
-        struct SnitchState {
+        /*struct SnitchState {
 
             real_lib: Library,
 
             log_tx: Sender<Message>,
             receiver_handle: Mutex<Option<JoinHandle<()>>>,
-        }
+        }*/
+
+        // real_lib: necessary for function calls synchronously
+        // log_tx: necessary for function calls synchronously
+        // receiver_handle: can be spun up asynchronously
 
         #[derive(Copy, Clone)]
         struct CallEvent {
@@ -128,7 +133,7 @@ fn consts(num: usize, symbols: &[String]) -> TokenStream {
             Shutdown,
         }
 
-        const MAX_BATCH: usize = 256;
+        const MAX_BATCH: usize = 2048;
 
         static SYMBOLS: [&str; #num] = [
             #(#symbols),*
@@ -141,11 +146,28 @@ fn state_lazylock(
     log_file_path: &str
 ) -> TokenStream {
 
-    let receiver = receiver_thread(log_file_path);
+    let receiver = receiver_thread(real_so_path, log_file_path);
 
     quote! {
 
-        static STATE: LazyLock<SnitchState> = LazyLock::new(|| {
+        static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
+
+            unsafe { Library::new(#real_so_path)
+                .expect("SNITCH: failed to load original .so") }
+        });
+
+        static LOG_SENDER: LazyLock<Sender<Message>> = LazyLock::new(|| {
+
+            let (tx, rx) = bounded::<Message>(MAX_BATCH);
+
+            let _ = RECEIVER_HANDLE.set(Mutex::new(Some(#receiver)));
+
+            tx
+        });
+
+        static RECEIVER_HANDLE: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+
+        /*static STATE: LazyLock<SnitchState> = LazyLock::new(|| {
 
             let real_lib = unsafe { Library::new(#real_so_path)
                 .expect("SNITCH: failed to load original .so") };
@@ -161,15 +183,25 @@ fn state_lazylock(
             let receiver_handle = Mutex::new(Some(#receiver));
 
             SnitchState { real_lib, log_tx: tx, receiver_handle }
-        });
+        });*/
     }
 }
 
-fn receiver_thread(log_file_path: &str) -> TokenStream {
+fn receiver_thread(
+    real_so_path: &str,
+    log_file_path: &str,
+) -> TokenStream {
 
     quote! {
 
         thread::spawn(move || {
+
+            let so_id = #real_so_path.to_string();
+            let calling_process = process::id();
+
+            let calling_process_name = fs::read_to_string("/proc/self/comm")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
 
             let file = if let Ok(f) = OpenOptions::new()
                 .create(true)
@@ -231,19 +263,18 @@ fn record_call() -> TokenStream {
                 }
             };
 
-            thread::spawn(move || {
 
-                let _ = STATE.log_tx.try_send(
-                    Call(CallEvent {
-                        fn_idx,
-                        timestamp_ns:
+            let _ = LOG_SENDER.try_send(
+
+                Call(CallEvent {
+                    fn_idx,
+                    timestamp_ns:
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_nanos() as u64)
                             .unwrap_or(0),
-                    })
-                );
-            });
+                })
+            );
 
             target
         }
@@ -257,14 +288,15 @@ fn dtor() -> TokenStream {
         #[dtor]
         unsafe fn snitch_destructor() {
 
-            if LazyLock::get(&STATE).is_none() { return; }
+            if let Some(receiver_handle) = RECEIVER_HANDLE.get() {
 
-            if let Err(_) = STATE.log_tx.try_send(Message::Shutdown) { return; }
+                if let Err(_) = LOG_SENDER.try_send(Message::Shutdown) { return; }
 
-            if let Ok(mut lock) = STATE.receiver_handle.lock() { if let Some(handle) = lock.take() {
+                if let Ok(mut lock) = receiver_handle.lock() { if let Some(handle) = lock.take() {
 
-                let _ = handle.join();
-            }}
+                    let _ = handle.join();
+                }}
+            }
         }
     }
 }
