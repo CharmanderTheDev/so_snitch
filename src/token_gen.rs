@@ -154,7 +154,7 @@ fn state_lazylock(
             tx
         });
 
-        static RECEIVER_HANDLE: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+        static RECEIVER_HANDLE: OnceLock<Mutex<Option<JoinHandle<Result<(), String>>>>> = OnceLock::new();
     }
 }
 
@@ -165,7 +165,7 @@ fn receiver_thread(
 
     quote! {
 
-        thread::spawn(move || {
+        thread::spawn(move || -> Result<(), String> {
 
             let so_id = #real_so_path.to_string();
             let calling_process = process::id();
@@ -174,10 +174,14 @@ fn receiver_thread(
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "unknown".to_string());
 
-            let file = if let Ok(f) = OpenOptions::new()
+            let file = match OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(#log_file_path) { f } else { return };
+                .open(#log_file_path)
+                {
+                    Ok(f) => f,
+                    Err(e) => { return Err(format!("receiver could not open log: {e}")); }
+                };
 
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
             let mut output = String::with_capacity(256 * 1024);
@@ -220,7 +224,19 @@ fn receiver_thread(
                     };
                 });
 
-                writer.write_all(output.as_bytes());
+                match writer.get_ref().lock() {
+
+                    Ok(_) => {
+
+                        writer.write_all(output.as_bytes());
+                        let _ = writer.get_ref().unlock();
+                    }
+
+                    Err(e) => {
+
+                        return Err(format!("receiver could not acquire lock: {e}"));
+                    }
+                }
 
                 if shutdown {
 
@@ -229,6 +245,8 @@ fn receiver_thread(
             }
 
             writer.flush();
+
+            Ok(())
         })
     }
 }
@@ -283,7 +301,11 @@ fn dtor() -> TokenStream {
 
                 if let Ok(mut lock) = receiver_handle.lock() && let Some(handle) = lock.take() {
 
-                    let _ = handle.join();
+                    match handle.join() {
+
+                        Ok(Err(e)) => { eprintln!("SNITCH: {e}"); },
+                        _ => { },
+                    }
                 }
             }
         }
