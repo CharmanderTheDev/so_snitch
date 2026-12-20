@@ -1,4 +1,4 @@
-use proc_macro2::{Ident, Span, TokenStream};
+use     proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 
 fn ptr_static(
@@ -107,17 +107,6 @@ fn imports() -> TokenStream {
 fn consts(num: usize, symbols: &[String]) -> TokenStream {
 
     quote! {
-        /*struct SnitchState {
-
-            real_lib: Library,
-
-            log_tx: Sender<Message>,
-            receiver_handle: Mutex<Option<JoinHandle<()>>>,
-        }*/
-
-        // real_lib: necessary for function calls synchronously
-        // log_tx: necessary for function calls synchronously
-        // receiver_handle: can be spun up asynchronously
 
         #[derive(Copy, Clone)]
         struct CallEvent {
@@ -166,24 +155,6 @@ fn state_lazylock(
         });
 
         static RECEIVER_HANDLE: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
-
-        /*static STATE: LazyLock<SnitchState> = LazyLock::new(|| {
-
-            let real_lib = unsafe { Library::new(#real_so_path)
-                .expect("SNITCH: failed to load original .so") };
-
-            let (tx, rx) = bounded::<Message>(MAX_BATCH);
-            let so_id = #real_so_path.to_string();
-            let calling_process = process::id();
-
-            let calling_process_name = fs::read_to_string("/proc/self/comm")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "unknown".to_string());
-
-            let receiver_handle = Mutex::new(Some(#receiver));
-
-            SnitchState { real_lib, log_tx: tx, receiver_handle }
-        });*/
     }
 }
 
