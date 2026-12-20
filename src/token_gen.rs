@@ -88,19 +88,19 @@ fn imports() -> TokenStream {
 
         #![allow(warnings)]
 
-        use crossbeam_channel::{bounded, Sender, Receiver};
         use crate::Message::Call;
+        use crossbeam_channel::{bounded, Receiver, Sender};
         use dtor::dtor;
         use libloading::Library;
         use std::collections::VecDeque;
-        use std::sync::{Mutex, LazyLock, OnceLock};
-        use std::num::NonZeroUsize;
-        use std::thread::{self, JoinHandle};
         use std::fs::OpenOptions;
-        use std::io::{BufWriter, Write};
-        use std::process;
-        use std::time::{SystemTime, UNIX_EPOCH};
         use std::fs;
+        use std::io::{BufWriter, Write};
+        use std::num::NonZeroUsize;
+        use std::process;
+        use std::sync::{LazyLock, Mutex, OnceLock};
+        use std::thread::{self, JoinHandle};
+        use std::time::{SystemTime, UNIX_EPOCH};
     }
 }
 
