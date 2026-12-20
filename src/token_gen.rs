@@ -264,7 +264,7 @@ fn record_call() -> TokenStream {
             };
 
 
-            let _ = LOG_SENDER.try_send(
+             let _ = LOG_SENDER.send(
 
                 Call(CallEvent {
                     fn_idx,
@@ -287,6 +287,8 @@ fn dtor() -> TokenStream {
 
         #[dtor]
         unsafe fn snitch_destructor() {
+
+
 
             if let Some(receiver_handle) = RECEIVER_HANDLE.get() {
 
