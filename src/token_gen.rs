@@ -295,11 +295,11 @@ fn dtor() -> TokenStream {
         unsafe fn snitch_destructor() {
 
 
-            if let Some(receiver_handle) = RECEIVER_HANDLE.get() &&
-                LOG_SENDER.send(Message::Shutdown).is_ok() &&
-                let Ok(mut lock) = receiver_handle.lock() &&
-                let Some(handle) = lock.take() &&
-                let Ok(Err(e)) = handle.join() { eprintln!("SNITCH: {e}"); }
+            if let Some(receiver_handle) = RECEIVER_HANDLE.get() &&          // If we never initialized it, don't do anything in the dtor
+                LOG_SENDER.send(Message::Shutdown).is_ok() &&                // Making sure the line is still open while sending the shutdown signal
+                let Ok(mut lock) = receiver_handle.lock() &&                 // getting a lock the receiver mutex
+                let Some(handle) = lock.take() &&                            // grabbing the handle from behind the Option
+                let Ok(Err(e)) = handle.join() { eprintln!("SNITCH: {e}"); } // emitting an error if the receiver threw one
         }
     }
 }
