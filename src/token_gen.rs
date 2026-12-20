@@ -289,15 +289,14 @@ fn dtor() -> TokenStream {
         unsafe fn snitch_destructor() {
 
 
-
             if let Some(receiver_handle) = RECEIVER_HANDLE.get() {
 
-                if let Err(_) = LOG_SENDER.try_send(Message::Shutdown) { return; }
+                if LOG_SENDER.send(Message::Shutdown).is_err() { return; }
 
-                if let Ok(mut lock) = receiver_handle.lock() { if let Some(handle) = lock.take() {
+                if let Ok(mut lock) = receiver_handle.lock() && let Some(handle) = lock.take() {
 
                     let _ = handle.join();
-                }}
+                }
             }
         }
     }
