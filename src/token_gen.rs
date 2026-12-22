@@ -1,5 +1,7 @@
 use     proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
+use syn::LitStr;
+use crate::snitch_gen::ExportedSymbol;
 
 fn ptr_static(
     sym_name: &String,
@@ -24,7 +26,6 @@ fn ptr_static(
 fn trampoline(
     idx: usize,
     sym_name: &String,
-    _fn_ident: &Ident,
     ptr_ident: &Ident,
 ) -> TokenStream {
 
@@ -104,7 +105,14 @@ fn imports() -> TokenStream {
     }
 }
 
-fn consts(num: usize, symbols: &[String]) -> TokenStream {
+fn consts(num: usize, symbols: &[ExportedSymbol]) -> TokenStream {
+
+    let symbol_names: Vec<String> = symbols.into_iter()
+        .map(|ExportedSymbol { name, version, .. }| {
+
+          name.to_owned() + if let Some(version) = version { version } else { "" }
+
+    }).collect();
 
     quote! {
 
@@ -125,7 +133,7 @@ fn consts(num: usize, symbols: &[String]) -> TokenStream {
         const MAX_BATCH: usize = 2048;
 
         static SYMBOLS: [&str; #num] = [
-            #(#symbols),*
+            #(#symbol_names),*
         ];
     }
 }
@@ -304,9 +312,30 @@ fn dtor() -> TokenStream {
     }
 }
 
+fn directives(
+    symbols: &[ExportedSymbol]
+) -> Vec<LitStr> {
+
+    symbols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ExportedSymbol { name, version, default })| {
+
+            let Some(version) = version else { return None };
+
+            Some(LitStr::new(
+                &format!(
+                    ".symver __snitch_stub_{idx}, {name}{}{version}",
+                    if *default { "@@" } else { "@" }
+                ),
+                Span::call_site(),
+            ))
+        }).collect()
+}
+
 pub fn snitch_rust_token_stream(
     real_so_path: &str,
-    symbols: &[String],
+    symbols: &[ExportedSymbol],
     log_file_path: &str,
 ) -> TokenStream {
     let num = symbols.len();
@@ -314,12 +343,11 @@ pub fn snitch_rust_token_stream(
     let mut ptr_statics = Vec::with_capacity(num);
     let mut trampolines = Vec::with_capacity(num);
 
-    for (idx, sym_name) in symbols.iter().enumerate() {
-        let fn_ident = Ident::new(sym_name, Span::call_site());
+    for (idx, sym) in symbols.iter().enumerate() {
         let ptr_ident = format_ident!("REAL_PTR_{}", idx);
 
-        ptr_statics.push(ptr_static(&sym_name, &ptr_ident));
-        trampolines.push(trampoline(idx, &sym_name, &fn_ident, &ptr_ident));
+        ptr_statics.push(ptr_static(&sym.name, &ptr_ident));
+        trampolines.push(trampoline(idx, &sym.name, &ptr_ident));
     }
 
     let prologue = imports();

@@ -2,10 +2,11 @@
 
 use crate::root::{RootAccess, require_root};
 use crate::token_gen::snitch_rust_token_stream;
-use anyhow::{Error, bail};
-use goblin::elf::Elf;
+use anyhow::{anyhow, bail};
 use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC, STV_DEFAULT, STV_PROTECTED};
-use std::collections::HashSet;
+use goblin::elf::symver::{VERSYM_VERSION, Versym};
+use goblin::elf::{Elf, Sym};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Write;
@@ -20,31 +21,117 @@ const PRELOAD_PATH: &str = "/etc/ld.so.preload";
 const TEMPLATE_CARGO_TOML: &str = include_str!("../templates/Cargo.toml");
 const TEMPLATE_CARGO_LOCK: &str = include_str!("../templates/Cargo.lock");
 
-fn extract_exported_functions(so_path: &str) -> anyhow::Result<Vec<String>> {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExportedSymbol {
+
+    pub name: String,
+    pub version: Option<String>,
+    pub default: bool,
+}
+
+fn extract_version_names(
+    elf: &Elf,
+) -> Option<BTreeMap<u16, String>> {
+
+    elf.verdef.as_ref().map(|verdef| {
+
+        verdef.iter().map(|def| {
+
+            def.iter().next().map(|aux| {
+                elf.dynstrtab.get_at(aux.vda_name).map(|name| {
+
+                    (def.vd_ndx & VERSYM_VERSION, name.to_string())
+                })
+            })
+        }).flatten().flatten().collect()
+    })
+}
+
+fn should_export_symbol(
+    sym: &Sym,
+    vs: &Option<Versym>
+) -> bool {
+
+    let (sym_type, sym_bind, visibility) = (sym.st_type(), sym.st_bind(), sym.st_visibility());
+
+
+    (sym_type == STT_FUNC || sym_type == STT_GNU_IFUNC)               // Code object or indirect code object
+        && sym.st_shndx != 0                                          // Not an undefined reference
+        && (sym_bind == STB_GLOBAL || sym_bind == STB_WEAK)           // Not a local object
+        && (visibility == STV_DEFAULT || visibility == STV_PROTECTED) // Visible object
+        && vs.as_ref().is_none_or(|v| { v.version() != 0 })            // Version does not indicate local object
+}
+
+fn symbol_name(
+    elf: &Elf,
+    sym: &Sym
+) -> Option<String> {
+
+    if let Some(name) = elf.dynstrtab.get_at(sym.st_name)
+        && !name.is_empty()
+    { Some(name.to_string()) } else { None }
+}
+
+fn symbol_version(
+    versioning: Option<(&Versym, &BTreeMap<u16, String>)>,
+) -> anyhow::Result<Option<String>> {
+
+    versioning.map_or(Ok(None), |(vs, version_names)| {
+
+        match vs.version() {
+
+            0 => Err(anyhow!("attempted to get version from local symbol")),
+            1 => Ok(None),
+            version_idx => {
+
+                version_names
+                    .get(&version_idx)
+                    .ok_or(anyhow!("Missing definition for version index {version_idx}"))
+                    .map(|version| { Some(version.to_string()) })
+            }
+        }
+    })
+}
+
+fn symbol_is_default(
+    elf: &Elf,
+    vs: &Option<Versym>
+) -> bool {
+
+    vs.as_ref().is_none_or(|versym| {
+
+        versym.version() == 1 || !versym.is_hidden()
+    })
+}
+
+fn extract_exported_symbols(so_path: &str) -> anyhow::Result<Vec<ExportedSymbol>> {
 
     let buffer = fs::read(so_path)?;
     let elf = Elf::parse(&buffer)?;
 
     let mut funcs = HashSet::new();
-    for sym in &elf.dynsyms {
-        // Only grab defined, global/weak functions (ignore undefined imports)
+    let version_names = extract_version_names(&elf);
 
-        let sym_type = sym.st_type();
-        let sym_bind = sym.st_bind();
-        let visibility = sym.st_visibility();
+    for (idx, sym) in elf.dynsyms.iter().enumerate() {
 
-        if (sym_type == STT_FUNC || sym_type == STT_GNU_IFUNC)
-            && sym.st_shndx != 0
-            && (sym_bind == STB_GLOBAL || sym_bind == STB_WEAK)
-            && (visibility == STV_DEFAULT || visibility == STV_PROTECTED)
-        {
-            if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
-                if !name.is_empty() {
-                    funcs.insert(name.to_string());
-                }
+        let versym = &elf.versym.as_ref().map(|versym| { versym.get_at(idx) }).flatten();
+
+        if !should_export_symbol(&sym, versym) { continue; }
+
+        let Some(name) = symbol_name(&elf, &sym) else { continue; };
+        let version = symbol_version(versym.as_ref().zip(version_names.as_ref()))?;
+        let default = symbol_is_default(&elf, versym);
+
+        funcs.insert(
+            ExportedSymbol {
+
+                name,
+                version,
+                default
             }
-        }
+        );
     }
+
     Ok(funcs.into_iter().collect())
 }
 
@@ -54,7 +141,7 @@ pub fn gen_snitch_rust_file(
     log_file_path: &str,
 ) -> anyhow::Result<()> {
 
-    let symbols = extract_exported_functions(real_so_path)?;
+    let symbols = extract_exported_symbols(real_so_path)?;
     let tokens = snitch_rust_token_stream(real_so_path, &symbols, &log_file_path);
 
     let raw_code = tokens.to_string();
@@ -91,7 +178,7 @@ pub fn gen_snitch_so(
 
     if let Err(e) = fs::remove_dir_all(tmp_dir) {
         if e.kind() != ErrorKind::NotFound {
-            return Err(Error::from(e));
+            return Err(anyhow!(e));
         }
     }
 
