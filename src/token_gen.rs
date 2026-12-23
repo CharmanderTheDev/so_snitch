@@ -314,9 +314,9 @@ fn dtor() -> TokenStream {
 
 fn directives(
     symbols: &[ExportedSymbol]
-) -> Vec<LitStr> {
+) -> TokenStream {
 
-    symbols
+    let directives: Vec<LitStr> = symbols
         .iter()
         .enumerate()
         .filter_map(|(idx, ExportedSymbol { name, version, default })| {
@@ -330,7 +330,14 @@ fn directives(
                 ),
                 Span::call_site(),
             ))
-        }).collect()
+        }).collect();
+
+    quote!{
+
+        std::arch::global_asm!(
+            #( #directives ),*
+        )
+    }
 }
 
 pub fn snitch_rust_token_stream(
@@ -351,6 +358,8 @@ pub fn snitch_rust_token_stream(
     }
 
     let prologue = imports();
+    let directives = directives(symbols);
+
     let statics = consts(num, &symbols);
     let state_lazylock = state_lazylock(real_so_path, log_file_path);
 
@@ -361,12 +370,14 @@ pub fn snitch_rust_token_stream(
     quote! {
 
         #prologue
+        #directives
+
         #statics
         #(#ptr_statics)*
+
         #state_lazylock
 
         #(#trampolines)*
-
         #record
 
         #dtor
